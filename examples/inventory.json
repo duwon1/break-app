@@ -1,0 +1,8 @@
+{
+  "pages": [],
+  "api": [
+    { "method": "GET", "path": "/api/subscribers", "private": true },
+    { "method": "POST", "path": "/subscribe", "form": { "email": "kim@example.com" } },
+    { "method": "PUT", "path": "/api/profile", "body": { "name": "Kim", "memo": "" } }
+  ]
+}

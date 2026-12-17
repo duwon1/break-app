@@ -47,14 +47,19 @@ export async function loseResponse(page, match) {
   });
 }
 
-// The request never reaches the server.
-export async function fail(page, match, status = 500) {
-  await page.route(match, (route) => route.fulfill({ status, body: 'error' }));
+// The request never reaches the server. `only` is 'reads' or 'writes'; leave it out to fail both.
+export async function fail(page, match, status = 500, only) {
+  await page.route(match, (route) => {
+    const read = ['GET', 'HEAD'].includes(route.request().method());
+    if ((only === 'reads' && !read) || (only === 'writes' && read)) return route.fallback();
+    return route.fulfill({ status, body: 'error' });
+  });
 }
 
 export async function twoTabs(context, url) {
   assertLocal(url);
   const tabs = [await context.newPage(), await context.newPage()];
-  for (const tab of tabs) await tab.goto(url);
+  // Wait for each tab to load its data, or a late load would overwrite what the test types.
+  for (const tab of tabs) await tab.goto(url, { waitUntil: 'networkidle' });
   return tabs;
 }

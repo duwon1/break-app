@@ -6,7 +6,7 @@
     {
       "name": "break-app",
       "source": "./",
-      "description": "Runs a set of tests against your local web app, finds bugs, proves them with tests, and fixes them after you approve."
+      "description": "Reads your local web app's code, tests the running app, proves bugs with tests, writes a Markdown report, and fixes what you approve."
     }
   ]
 }

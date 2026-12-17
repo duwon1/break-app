@@ -1,6 +1,6 @@
 # break-app
 
-An agent skill that runs a set of tests against your web app, finds bugs, proves them with tests, and fixes them after you approve.
+An agent skill that reads your web app's code, runs tests against the running app, proves the bugs it finds with tests, writes a Markdown report, and fixes what you approve.
 
 It only runs against a local server.
 
@@ -29,10 +29,12 @@ Or just ask: "Break my app at http://localhost:3000"
 
 ## What it does
 
-1. **Scan** (automatic): visits linked pages, presses every button once, twice and with the server failing, checks phone width, tries script injection.
-2. **Probe** (by the agent, after reading your code): the cases below.
-3. **Prove**: one failing Playwright test per bug.
-4. **Fix**: only what you approve, then the same test must pass.
+1. **Map**: the agent reads your code and lists pages, API routes, actions that change data and suspicious spots.
+2. **Scan** (automatic): every listed page and button, plus broken requests to the listed API routes.
+3. **Probe**: the cases that need to know what your app means.
+4. **Prove**: one failing Playwright test per bug.
+5. **Report**: `.break-app/report.md`, with a table of what was and was not covered.
+6. **Fix**: only what you approve, then the same test must pass.
 
 The scan can be run on its own, from a project that has Playwright installed:
 
@@ -40,19 +42,30 @@ The scan can be run on its own, from a project that has Playwright installed:
 node skills/break-app/scripts/scan.mjs http://localhost:3000
 ```
 
+Options: `--routes inventory.json` (pages and API routes), `--auth state.json` (logged-in pages), `--out folder`.
+
 ## What it tries
 
-| Probe | Typical damage |
+| Area | Typical damage |
 |---|---|
-| Double click | two orders |
-| Response lost, user retries | charged twice |
-| Failed request | "Saved!" when nothing was saved |
-| Two tabs | one edit silently erases the other |
+| Double click, lost response and retry | two orders |
+| Failed or offline save | "Saved!" when nothing was saved |
+| Data fails to load, is empty or very long | blank page, script error, broken layout |
+| Acting before data has loaded | saved data wiped |
+| Two tabs, out-of-order answers | edits or newer results lost |
 | Refresh or back after submit | form sent again |
-| Out-of-order answers | stale search results |
-| Hostile input | script runs, broken emoji |
-| Every button and link | script error, dead link |
-| Phone width | page scrolls sideways |
+| Empty, very long and script input | script runs, page stretches |
+| Broken requests sent straight to the API | server crashes, bad data stored |
+| API without login | other people's data exposed |
+| Every page and button | script error, dead link, missing file, unnamed field, sideways scroll on phones |
+
+## Limits
+
+- It cannot cover every situation. The report lists what was not tested.
+- Rules only your app has (prices, permissions) need the agent or you to write them down as tests.
+- Streamlit and Gradio send actions over a websocket or queue, so the automatic double-click and failed-save checks do not apply. It has not been tried on a Python app.
+- Logged-in scanning (`--auth`) has not been tried against a real login, and apps that log in with bearer tokens get their API requests sent without one.
+- Tried only on Windows 10 with Google Chrome.
 
 ## Example
 
@@ -67,9 +80,9 @@ npm run test:fixed  # fixed app: every test passes
 
 Measured on Windows 10 with Google Chrome and Playwright 1.66:
 
-| App | 12 tests, repeated twice | Automatic scan alone |
+| App | 23 tests, repeated twice | Automatic scan with `--routes inventory.json` |
 |---|---|---|
-| `server.js` | 24 failed | 8 problems |
-| `server-fixed.js` | 24 passed | 0 problems |
+| `server.js` | 46 failed | 22 problems |
+| `server-fixed.js` | 46 passed | 0 problems |
 
 The example has no test for the back button or for a slow answer followed by a second action.

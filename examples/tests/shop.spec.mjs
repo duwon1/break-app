@@ -1,4 +1,7 @@
 import { test, expect } from '@playwright/test';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { fileURLToPath } from 'node:url';
 import { NASTY, rapidClick, slow, loseResponse, fail, twoTabs } from '../../skills/break-app/scripts/abuse.mjs';
 
 // The server keeps state in memory, so the tests run one at a time (see the config).
@@ -84,13 +87,14 @@ test('second tab does not silently overwrite the first', async ({ context, baseU
 
 test('refresh after signup does not sign up twice', async ({ page, request }) => {
   await open(page);
-  const before = await count(request, '/api/subscribers');
+  const signups = async () => (await (await request.get('/api/subscriber-count')).json()).count;
+  const before = await signups();
 
   await page.click('text=Subscribe');
   await expect(page.getByText('Thanks!')).toBeVisible();
   await page.reload();
 
-  expect((await count(request, '/api/subscribers')) - before).toBe(1);
+  expect((await signups()) - before).toBe(1);
 });
 
 test('old search result does not replace a newer one', async ({ page }) => {
@@ -157,4 +161,100 @@ test('page fits a phone screen', async ({ page }) => {
   );
 
   expect(overflow).toBeLessThanOrEqual(1);
+});
+
+// A crash would take the shared server down with it, so these start their own.
+async function withOwnServer(use) {
+  const file = fileURLToPath(new URL(`../${process.env.APP_FILE || 'server.js'}`, import.meta.url));
+  const child = spawn(process.execPath, [file], { env: { ...process.env, PORT: '0' } });
+  try {
+    const [line] = await once(child.stdout, 'data');
+    await use(`http://127.0.0.1:${String(line).match(/\d+/)[0]}`);
+  } finally {
+    child.kill();
+  }
+}
+
+const answers = (url, init) => fetch(url, init).then(() => true, () => false);
+
+test('an address with two slashes does not stop the shop', async () => {
+  await withOwnServer(async (base) => {
+    await answers(`${base}//`);
+    expect(await answers(base)).toBe(true);
+  });
+});
+
+test('a broken profile request does not stop the shop', async () => {
+  await withOwnServer(async (base) => {
+    await answers(`${base}/api/profile`, { method: 'PUT', body: 'not json' });
+    expect(await answers(base)).toBe(true);
+  });
+});
+
+test('the logo loads', async ({ page }) => {
+  await open(page);
+
+  expect(await page.locator('h1 img').evaluate((img) => img.naturalWidth)).toBeGreaterThan(0);
+});
+
+test('every field has a name', async ({ page }) => {
+  await open(page);
+
+  await expect(page.getByLabel('Search')).toBeVisible();
+  await expect(page.getByLabel('Email')).toBeVisible();
+});
+
+test('tells the user when data cannot load', async ({ page }) => {
+  await fail(page, '**/api/**', 500, 'reads');
+  await page.goto('/');
+
+  await expect(page.getByText(/could not load/i)).toBeVisible();
+});
+
+test('Save waits for the profile', async ({ page }) => {
+  await fail(page, '**/api/profile', 500, 'reads');
+  await open(page);
+
+  await expect(page.locator('#save')).toBeDisabled();
+});
+
+test('empty values from the server do not break the page', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  await page.route('**/api/profile', (route) => route.fulfill({ json: { name: null, memo: null } }));
+  await open(page);
+
+  expect(errors).toEqual([]);
+});
+
+test('offline save tells the user', async ({ page, context }) => {
+  await open(page);
+  await context.setOffline(true);
+
+  await page.click('#save');
+
+  await expect(page.locator('#status')).toHaveText(/fail/i);
+});
+
+test('the subscriber list is not open to everyone', async ({ request }) => {
+  expect((await request.get('/api/subscribers')).status()).toBe(401);
+});
+
+test('the newsletter refuses an empty email', async ({ request }) => {
+  const response = await request.post('/subscribe', { form: { email: '' }, maxRedirects: 0 });
+
+  expect(response.status()).toBe(400);
+});
+
+test('a very long name stays inside the page', async ({ page }) => {
+  await open(page);
+
+  await page.fill('#name', 'a'.repeat(5000));
+  const saved = page.waitForResponse(isSave);
+  await page.click('#save');
+  await saved;
+
+  await expect
+    .poll(() => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth))
+    .toBeLessThanOrEqual(1);
 });

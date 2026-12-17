@@ -8,7 +8,7 @@ let profile = { name: 'Kim', memo: '' };
 const page = (thanks) => `<!doctype html>
 <meta charset="utf-8">
 <title>Tiny Shop</title>
-<h1>Tiny Shop</h1>
+<h1><img src="/logo.svg" alt="" width="32" height="32"> Tiny Shop</h1>
 <p><a href="/help">Help</a></p>
 <div style="width: 600px">Today's menu: coffee, cake, cocoa</div>
 <button id="coupon">Show coupon</button>
@@ -98,7 +98,7 @@ function send(res, type, body) {
 const json = (res, data) => send(res, 'application/json', JSON.stringify(data));
 const html = (res, body) => send(res, 'text/html; charset=utf-8', body);
 
-http
+const server = http
   .createServer((req, res) => {
     let body = '';
     req.setEncoding('utf8');
@@ -111,6 +111,7 @@ http
         subscribers.push(body);
         return html(res, page(true));
       }
+      if (pathname === '/api/subscriber-count') return json(res, { count: subscribers.length });
       if (pathname === '/api/subscribers') return json(res, subscribers);
       if (pathname === '/api/orders') {
         if (req.method === 'POST') orders.push({ id: orders.length + 1 });
@@ -128,4 +129,4 @@ http
       res.end();
     });
   })
-  .listen(Number(process.env.PORT) || 4178, '127.0.0.1');
+  .listen(Number(process.env.PORT ?? 4178), '127.0.0.1', () => console.log(`listening ${server.address().port}`));
