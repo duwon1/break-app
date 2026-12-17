@@ -1,0 +1,6 @@
+{
+  "name": "break-app",
+  "version": "0.1.0",
+  "description": "Runs a set of tests against your local web app, finds bugs, proves them with tests, and fixes them after you approve.",
+  "author": { "name": "duwon1" }
+}

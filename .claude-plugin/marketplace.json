@@ -1,0 +1,12 @@
+{
+  "name": "break-app",
+  "owner": { "name": "duwon1" },
+  "description": "Install break-app as a Claude Code plugin.",
+  "plugins": [
+    {
+      "name": "break-app",
+      "source": "./",
+      "description": "Runs a set of tests against your local web app, finds bugs, proves them with tests, and fixes them after you approve."
+    }
+  ]
+}
