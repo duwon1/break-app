@@ -1,6 +1,6 @@
 {
   "name": "break-app",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Reads your local web app's code, tests the running app, proves bugs with tests, writes a Markdown report, and fixes what you approve.",
   "author": { "name": "duwon1" }
 }

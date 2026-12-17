@@ -36,8 +36,8 @@ const MAX_BUTTONS = 30; // per page
 const BUTTONS = 'button, input[type=submit], input[type=button], [role=button]';
 const FIELDS = 'textarea, input:not([type]), input[type=text], input[type=search], input[type=email]';
 const RISKY = /delete|remove|log ?out|sign ?out|pay|buy|purchase|refund|삭제|탈퇴|로그아웃|결제|구매|환불/i;
-const SUCCESS = /saved|success|done|complete|thank|완료|성공|저장되/i;
-const MESSAGE = /error|fail|could not|couldn't|try again|retry|offline|오류|실패|다시|없습니다/i;
+const SUCCESS = /saved|success|done|complete|thank|완료|성공|저장(되|됐|했)|등록(되|됐|했)/i;
+const MESSAGE = /error|fail|could ?n.t|could not|unable|not |try again|retry|offline|오류|실패|다시|없습니다|못|않/i;
 const isWrite = (request) => !['GET', 'HEAD', 'OPTIONS'].includes(request.method());
 const isLocal = (url) => ['localhost', '127.0.0.1', '[::1]'].includes(new URL(url).hostname);
 const origin = new URL(start).origin;
@@ -65,7 +65,32 @@ const swollen = (v, listDone = false) => {
   return typeof v === 'string' ? 'x'.repeat(2000) : v;
 };
 
+let dead = false;
+const alive = () => fetch(start, { signal: AbortSignal.timeout(5000) }).then(() => true, () => false);
+
 const browser = await chromium.launch({ channel: 'chrome' }).catch(() => chromium.launch());
+
+// If Node cannot reach the app to begin with (it blocks some ports), silence later proves nothing.
+const reachable = await alive();
+
+// One step of the scan. A step that breaks is noted, and a dead app ends the scan with a report.
+async function attempt(where, target, step) {
+  if (dead) return undefined;
+  let result;
+  let error;
+  try {
+    result = await step();
+  } catch (caught) {
+    error = caught.message.split('\n')[0];
+  }
+  if (reachable && !(await alive())) {
+    dead = true;
+    report('high', 'server-crash', where, target, 'the app stopped answering here. Restart it.');
+  } else if (error) {
+    skipped.push(`${where} ${target}: could not be checked (${error})`);
+  }
+  return result;
+}
 
 // writes: 'error' | 'offline'   reads (fetch and XHR only): 'error' | 'empty' | 'huge'
 async function open(url, { writes, reads } = {}) {
@@ -151,15 +176,17 @@ const overflowOf = (page) =>
   page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
 
 // 1. Every page: reachable by links, plus the ones the code inventory lists.
-const queue = [start, ...(inventory.pages || []).map((p) => new URL(p, start).href)].map((url) => ({
-  url: new URL(url).href,
-  from: '(listed)',
-}));
+const listed = [start];
+for (const entry of inventory.pages || []) {
+  const url = new URL(entry, start);
+  if (url.origin === origin) listed.push(url.href);
+  else skipped.push(`${entry}: listed page is on another address, not opened`);
+}
+const queue = listed.map((url) => ({ url: new URL(url).href, from: '(listed)' }));
 const seen = new Set(queue.map((item) => item.url));
 const pages = [];
 
-while (queue.length && pages.length < MAX_PAGES) {
-  const { url, from } = queue.shift();
+async function visit(url, from) {
   const path = pathOf(url);
   console.log(`opening ${path}`);
   const { context, page, state } = await open(url);
@@ -167,7 +194,7 @@ while (queue.length && pages.length < MAX_PAGES) {
   if (state.status >= 400) {
     report('medium', 'broken-link', from, path, `opening it gives ${state.status}`);
     await context.close();
-    continue;
+    return;
   }
   if (state.errors.length) report('medium', 'error-on-load', path, 'page', state.errors[0]);
   for (const file of state.missing) report('medium', 'missing-file', path, file, 'the page asks for a file that is not there');
@@ -200,7 +227,8 @@ while (queue.length && pages.length < MAX_PAGES) {
     skipped.push(`${path}: ${buttons.length - MAX_BUTTONS} more buttons were not pressed`);
     buttons.length = MAX_BUTTONS;
   }
-  pages.push({ url, path, buttons });
+  const text = await bodyText(page);
+  pages.push({ url, path, buttons, text });
 
   await page.setViewportSize({ width: 375, height: 812 });
   const overflow = await overflowOf(page);
@@ -208,13 +236,28 @@ while (queue.length && pages.length < MAX_PAGES) {
   await context.close();
 }
 
+while (queue.length && pages.length < MAX_PAGES && !dead) {
+  const { url, from } = queue.shift();
+  await attempt(from, pathOf(url), () => visit(url, from));
+}
+if (!pages.length && !findings.size) {
+  console.error(`Could not check ${start}. ${skipped.join('; ')}`);
+  await browser.close();
+  process.exit(2);
+}
+
 // 2. The same pages when loading goes wrong.
-for (const { url, path } of pages) {
+const newLines = (before, after) => {
+  const old = new Set(before.split('\n'));
+  return after.split('\n').filter((line) => !old.has(line)).join(' ');
+};
+
+async function loadBadly(url, path, text) {
   const failed = await open(url, { reads: 'error' });
   if (failed.state.tampered) {
     if (failed.state.errors.length) {
       report('medium', 'load-failure-crash', path, 'page', failed.state.errors[0]);
-    } else if (!MESSAGE.test(await bodyText(failed.page))) {
+    } else if (!MESSAGE.test(newLines(text, await bodyText(failed.page)))) {
       report('medium', 'load-failure-silent', path, 'page', 'data cannot be loaded and nothing says so');
     }
   }
@@ -234,68 +277,77 @@ for (const { url, path } of pages) {
   }
 }
 
+for (const { url, path, text } of pages) {
+  await attempt(path, 'page', () => loadBadly(url, path, text));
+}
+
 // 3. Press every button: once, twice, with the server failing, and offline.
+async function pressAll(url, path, button) {
+  const { index, label } = button;
+  const name = `button "${label}"`;
+  if (RISKY.test(label)) {
+    skipped.push(`${path} ${name}: looks destructive or paid`);
+    return;
+  }
+
+  const once = await open(url);
+  await fill(once.page);
+  once.state.errors.length = 0;
+  await press(once, index);
+  if (once.state.errors.length) report('high', 'button-error', path, name, once.state.errors[0]);
+  const writes = once.state.writes.length;
+  if (once.state.writes.some((r) => r.isNavigationRequest())) {
+    await once.page.reload().catch(() => {});
+    await settle(once.page, once.state);
+    if (once.state.writes.length > writes) {
+      report('medium', 'refresh-resubmits', path, name, 'refreshing the result sends the form again');
+    }
+  }
+  await once.context.close();
+  if (!writes) return;
+  button.sends = true;
+
+  const twice = await open(url);
+  await fill(twice.page);
+  await twice.page.locator(BUTTONS).nth(index).evaluate((el) => {
+    el.click();
+    el.click();
+  });
+  await settle(twice.page, twice.state);
+  const sent = new Set();
+  for (const r of twice.state.writes) {
+    const key = `${r.method()} ${r.url()} ${r.postData()}`;
+    if (sent.has(key)) {
+      // A repeated POST usually creates a second record; PUT and PATCH usually do not.
+      if (r.method() === 'POST') report('high', 'double-submit', path, name, 'a double click sends the same request twice');
+      else notes.add(`${path} ${name}: a double click repeats a ${r.method()} request`);
+    }
+    sent.add(key);
+  }
+  await twice.context.close();
+
+  for (const mode of ['error', 'offline']) {
+    const broken = await open(url, { writes: mode });
+    await fill(broken.page);
+    const before = await bodyText(broken.page);
+    await press(broken, index);
+    const after = await bodyText(broken.page);
+    const added = newLines(before, after);
+    const when = mode === 'error' ? 'the server fails' : 'the internet is off';
+    if (after === before) {
+      report('medium', `${mode}-silent`, path, name, `${when} and the screen does not change`);
+    } else if (SUCCESS.test(added) && !MESSAGE.test(added)) {
+      report('high', `${mode}-false-success`, path, name, `${when} but the screen says "${added.trim()}"`);
+    }
+    await broken.context.close();
+  }
+}
+
 for (const { url, path, buttons } of pages) {
+  if (dead) break;
   console.log(`pressing ${buttons.length} button(s) on ${path}`);
   for (const button of buttons) {
-    const { index, label } = button;
-    const name = `button "${label}"`;
-    if (RISKY.test(label)) {
-      skipped.push(`${path} ${name}: looks destructive or paid`);
-      continue;
-    }
-
-    const once = await open(url);
-    await fill(once.page);
-    once.state.errors.length = 0;
-    await press(once, index);
-    if (once.state.errors.length) report('high', 'button-error', path, name, once.state.errors[0]);
-    const writes = once.state.writes.length;
-    if (once.state.writes.some((r) => r.isNavigationRequest())) {
-      await once.page.reload().catch(() => {});
-      await settle(once.page, once.state);
-      if (once.state.writes.length > writes) {
-        report('medium', 'refresh-resubmits', path, name, 'refreshing the result sends the form again');
-      }
-    }
-    await once.context.close();
-    if (!writes) continue;
-    button.sends = true;
-
-    const twice = await open(url);
-    await fill(twice.page);
-    await twice.page.locator(BUTTONS).nth(index).evaluate((el) => {
-      el.click();
-      el.click();
-    });
-    await settle(twice.page, twice.state);
-    const sent = new Set();
-    for (const r of twice.state.writes) {
-      const key = `${r.method()} ${r.url()} ${r.postData()}`;
-      if (sent.has(key)) {
-        // A repeated POST usually creates a second record; PUT and PATCH usually do not.
-        if (r.method() === 'POST') report('high', 'double-submit', path, name, 'a double click sends the same request twice');
-        else notes.add(`${path} ${name}: a double click repeats a ${r.method()} request`);
-      }
-      sent.add(key);
-    }
-    await twice.context.close();
-
-    for (const mode of ['error', 'offline']) {
-      const broken = await open(url, { writes: mode });
-      await fill(broken.page);
-      const before = await bodyText(broken.page);
-      await press(broken, index);
-      const after = await bodyText(broken.page);
-      const added = after.split('\n').filter((line) => !before.split('\n').includes(line)).join(' ');
-      const when = mode === 'error' ? 'the server fails' : 'the internet is off';
-      if (after === before) {
-        report('medium', `${mode}-silent`, path, name, `${when} and the screen does not change`);
-      } else if (SUCCESS.test(added)) {
-        report('high', `${mode}-false-success`, path, name, `${when} but the screen says "${added.trim()}"`);
-      }
-      await broken.context.close();
-    }
+    await attempt(path, `button "${button.label}"`, () => pressAll(url, path, button));
   }
 }
 
@@ -306,47 +358,53 @@ const forInput = (buttons) => {
 };
 
 // 4. Empty and very long input.
+async function oddInput(url, path, index, label, kind, value) {
+  const run = await open(url);
+  if (await run.page.locator(FIELDS).count()) {
+    await fill(run.page, value);
+    run.state.errors.length = 0;
+    const before = await overflowOf(run.page);
+    await press(run, index);
+    if (run.state.errors.length) {
+      report('high', 'input-error', path, `button "${label}"`, `${kind} input: ${run.state.errors[0]}`);
+    } else if (before <= 1 && (await overflowOf(run.page)) > 1) {
+      report('low', 'long-input-layout', path, `button "${label}"`, 'very long input pushes the page sideways');
+    }
+  }
+  await run.context.close();
+}
+
 console.log('trying empty, very long and script input');
 for (const { url, path, buttons } of pages) {
   for (const { index, label } of forInput(buttons)) {
     if (RISKY.test(label)) continue;
     for (const [kind, value] of [['empty', ''], ['very long', 'a'.repeat(5000)]]) {
-      const run = await open(url);
-      if (!(await run.page.locator(FIELDS).count())) {
-        await run.context.close();
-        continue;
-      }
-      await fill(run.page, value);
-      run.state.errors.length = 0;
-      const before = await overflowOf(run.page);
-      await press(run, index);
-      if (run.state.errors.length) {
-        report('high', 'input-error', path, `button "${label}"`, `${kind} input: ${run.state.errors[0]}`);
-      } else if (before <= 1 && (await overflowOf(run.page)) > 1) {
-        report('low', 'long-input-layout', path, `button "${label}"`, 'very long input pushes the page sideways');
-      }
-      await run.context.close();
+      await attempt(path, `button "${label}"`, () => oddInput(url, path, index, label, kind, value));
     }
   }
 }
 
 // 5. Script injection, late because it leaves the payload in the data.
 const payload = NASTY.find((value) => value.includes('onerror'));
+async function inject(url, path, index, label) {
+  const run = await open(url);
+  await fill(run.page, payload);
+  await press(run, index);
+  let ran = await run.page.evaluate(() => window.__xss);
+  if (!ran) {
+    await run.page.goto(url);
+    await settle(run.page, run.state);
+    ran = await run.page.evaluate(() => window.__xss);
+  }
+  if (ran) report('high', 'script-injection', path, `button "${label}"`, 'text typed by a user runs as code');
+  await run.context.close();
+  return ran;
+}
+
 for (const { url, path, buttons } of pages) {
   for (const { index, label } of forInput(buttons)) {
     if (RISKY.test(label)) continue;
-    const run = await open(url);
-    await fill(run.page, payload);
-    await press(run, index);
-    let ran = await run.page.evaluate(() => window.__xss);
-    if (!ran) {
-      await run.page.goto(url);
-      await settle(run.page, run.state);
-      ran = await run.page.evaluate(() => window.__xss);
-    }
-    if (ran) report('high', 'script-injection', path, `button "${label}"`, 'text typed by a user runs as code');
-    await run.context.close();
-    if (ran) break;
+    if (await attempt(path, `button "${label}"`, () => inject(url, path, index, label))) break;
   }
 }
 await browser.close();
@@ -355,10 +413,6 @@ await browser.close();
 const cookies = authFile
   ? JSON.parse(readFileSync(authFile, 'utf8')).cookies.map((c) => `${c.name}=${c.value}`).join('; ')
   : '';
-let dead = false;
-const alive = () => fetch(start, { signal: AbortSignal.timeout(5000) }).then(() => true, () => false);
-// If Node cannot reach the app to begin with (it blocks some ports), silence later proves nothing.
-const reachable = await alive();
 if (!reachable) skipped.push('direct requests: Node could not reach this address, so none were sent');
 
 async function send(target, init, what) {
@@ -395,7 +449,6 @@ for (const api of inventory.api || []) {
   const target = new URL(api.path, start);
   const method = (api.method || 'GET').toUpperCase();
   const where = `${method} ${api.path}`;
-  assertLocal(target.href);
   if (target.origin !== origin || method === 'DELETE' || RISKY.test(api.path)) {
     skipped.push(`${where}: not called (other origin, destructive or paid)`);
     continue;
